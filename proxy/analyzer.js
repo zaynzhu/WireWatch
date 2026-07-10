@@ -4,6 +4,10 @@
 
 const LARGE_SIZE = 1 * 1024 * 1024 // 异常大小阈值：1MB
 
+// 遥测/辅助端点：这些官方端点在中转环境里永远是 4XX（被拒），
+// 不算真异常，4XX 降级为灰色 TELEMETRY_BLOCKED，不进红色反常高亮
+const TELEMETRY_HOSTS = new Set(['api.anthropic.com'])
+
 // 常规方法白名单
 const NORMAL_METHODS = new Set(['GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'DELETE', 'PATCH'])
 
@@ -224,7 +228,11 @@ function analyze(input) {
 
   // 反常：非成功状态码
   if (input.status >= 500) flags.push('5XX')
-  else if (input.status >= 400) flags.push('4XX')
+  else if (input.status >= 400) {
+    // 遥测/辅助端点在中转环境里永远 4XX（被拒），不是真异常，降级为灰色标记
+    if (TELEMETRY_HOSTS.has(input.host)) flags.push('TELEMETRY_BLOCKED')
+    else flags.push('4XX')
+  }
   else if (input.status === 0) flags.push('ERR')
 
   // 反常：异常大小

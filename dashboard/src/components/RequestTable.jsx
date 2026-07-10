@@ -6,6 +6,7 @@ const FLAG_META = {
   ERR: { label: 'ERR', cls: 'ERR' },
   LARGE: { label: 'LARGE', cls: 'LARGE' },
   RARE: { label: 'RARE', cls: 'RARE' },
+  TELEMETRY_BLOCKED: { label: '遥测被拒', cls: 'TELEMETRY_BLOCKED' },
   LEAK_TOKEN: { label: 'LEAK:TOKEN', cls: 'LEAK_TOKEN' },
   LEAK_IP: { label: 'LEAK:IP', cls: 'LEAK_IP' },
   LEAK_UID: { label: 'LEAK:UID', cls: 'LEAK_UID' },
@@ -64,7 +65,7 @@ export default function RequestTable({ rows, abnormalOnly, onToggleAbnormal, abn
     })
   }
 
-  const shown = abnormalOnly ? rows.filter((r) => r.flags.length > 0) : rows
+  const shown = abnormalOnly ? rows.filter((r) => r.flags.some((f) => f !== 'RARE' && f !== 'TELEMETRY_BLOCKED')) : rows
 
   return (
     <div className="table-panel">
@@ -94,7 +95,8 @@ export default function RequestTable({ rows, abnormalOnly, onToggleAbnormal, abn
               </tr>
             )}
             {shown.map((r) => {
-              const abnormal = r.flags.length > 0
+              // 只“硬异常”才红：遥测被拒、罕见域名不触发高亮
+              const abnormal = r.flags.some((f) => f !== 'RARE' && f !== 'TELEMETRY_BLOCKED')
               const isOpen = expanded.has(r.id)
               return (
                 <React.Fragment key={r.id}>

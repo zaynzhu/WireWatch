@@ -35,7 +35,8 @@ export default function App() {
           return
         }
         setTotalSeen((n) => n + 1)
-        if (rec.flags && rec.flags.length > 0) {
+        // 反常计数同样排除 RARE / TELEMETRY_BLOCKED（与表格高亮口径一致）
+        if (rec.flags && rec.flags.some((f) => f !== 'RARE' && f !== 'TELEMETRY_BLOCKED')) {
           setAbnormalCount((n) => n + 1)
         }
         // 表格：最新在顶部，上限 500
