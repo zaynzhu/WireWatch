@@ -26,14 +26,17 @@ const SCAN_PATTERNS = [
   '/cgi-bin'
 ]
 
-// 敏感字段检测规则
+// 敏感字段检测规则（方案 A：鉴权豁免，只标“业务体里夹带的隐私”）
+// 思路：鉴权用的 token/cookie 出现在请求头里是正常的，不算泄露；
+//       只有在业务正文里出现 token、机器名、地理位置、登录名、公网 IP，才叫“可疑回传”。
 // match: 'name' = 匹配字段名关键字；'value' = 匹配值的正则
+// 关键字刻意收窄：去掉过宽的 'auth'/'key'/'user'/'uid'/'host'/'node'，避免合法 API 字段误伤
 const LEAK_RULES = [
-  { type: 'LEAK_TOKEN', match: 'name', pats: ['token', 'key', 'secret', 'auth', 'jwt', 'access_token', 'refresh_token', 'apikey', 'api_key'] },
+  { type: 'LEAK_TOKEN', match: 'name', pats: ['access_token', 'refresh_token', 'api_key', 'apikey', 'secret', 'jwt', 'token'] },
   { type: 'LEAK_IP', match: 'value', re: /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g },
-  { type: 'LEAK_UID', match: 'name', pats: ['user', 'uid', 'userid', 'user_id', 'account', 'login', 'username'] },
-  { type: 'LEAK_HOST', match: 'name', pats: ['host', 'hostname', 'machine', 'device', 'node', 'computer'] },
-  { type: 'LEAK_GEO', match: 'name', pats: ['region', 'area', 'country', 'city', 'province', 'geo', 'latitude', 'longitude', 'address'] }
+  { type: 'LEAK_UID', match: 'name', pats: ['username', 'account', 'login'] },
+  { type: 'LEAK_HOST', match: 'name', pats: ['hostname', 'machine', 'device', 'computer'] },
+  { type: 'LEAK_GEO', match: 'name', pats: ['region', 'country', 'city', 'province', 'latitude', 'longitude', 'address', 'geo'] }
 ]
 
 // 标准请求/响应头：每个请求都有，不参与敏感字段匹配，否则全是噪音
@@ -47,6 +50,14 @@ const STANDARD_HEADERS = new Set([
   'range', 'origin', 'dnt', 'sec-fetch-mode', 'sec-fetch-site', 'sec-fetch-dest',
   'sec-fetch-user', 'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform',
   'server', 'etag', 'last-modified', 'age', 'expires', 'vary', 'allow', 'location'
+])
+
+// 鉴权头：用于登录/会话的凭证，出现在这里是正常的，完全豁免（不标 LEAK）
+// 否则 Authorization / Cookie 里几乎每个请求都带 token，仪表盘会全红
+const AUTH_HEADERS = new Set([
+  'authorization', 'proxy-authorization', 'cookie', 'set-cookie',
+  'x-api-key', 'x-apikey', 'api-key', 'apikey',
+  'x-auth-token', 'x-access-token', 'access-token', 'x-csrf-token', 'x-xsrf-token'
 ])
 
 // 不同敏感类型的打码标签（出现在脱敏摘要里）
@@ -77,6 +88,8 @@ function scanHeaders(headers) {
     const lower = name.toLowerCase()
     // 标准头跳过：host/user-agent 等每个请求都有，标记它们会让仪表盘全是噪音
     if (STANDARD_HEADERS.has(lower)) continue
+    // 鉴权头跳过：Authorization/Cookie 里的 token 是正常登录凭证，不是泄露
+    if (AUTH_HEADERS.has(lower)) continue
     const type = classifyHeader(name)
     if (type) {
       leaks.push({ field: name, type })
@@ -167,12 +180,20 @@ function scanText(text, leaks) {
   }
 }
 
+// 按分隔符匹配关键字，避免子串误伤：
+//   'token' 能命中 'token' / 'access_token' / 'x-token' / 'token_id'
+//   但不会命中 'max_tokens' / 'tokens'（Anthropic API 的合法参数）
+//   支持 '_' 和 '-' 两种分隔符（body 用 _，headers 用 -）
 function matchName(name) {
   const n = String(name).toLowerCase()
   for (const rule of LEAK_RULES) {
     if (rule.match !== 'name') continue
     for (const p of rule.pats) {
-      if (n === p || n.includes(p)) return rule.type
+      if (n === p) return rule.type
+      if (n.startsWith(p + '_') || n.startsWith(p + '-')) return rule.type
+      if (n.endsWith('_' + p) || n.endsWith('-' + p)) return rule.type
+      if (n.includes('_' + p + '_') || n.includes('-' + p + '-') ||
+          n.includes('-' + p + '_') || n.includes('_' + p + '-')) return rule.type
     }
   }
   return null
@@ -220,11 +241,13 @@ function analyze(input) {
   // 敏感字段：扫请求体
   const { summary, leaks: bodyLeaks } = scanBody(input.reqBody || Buffer.alloc(0), input.reqContentType)
 
-  // 去重 leaks（headers + body 可能有同字段）
+  // 去重 leaks：按 “类型:末段字段名” 去重
+  // 这样 events.0.device_id / events.1.device_id / ... 只记一次（同名字段在数组里重复几百次没意义）
   const seen = new Set()
   const dedupLeaks = []
   for (const l of [...leaks, ...bodyLeaks]) {
-    const k = `${l.type}:${l.field}`
+    const lastSeg = String(l.field).split(/[.[\]]/).pop() || l.field
+    const k = `${l.type}:${lastSeg}`
     if (seen.has(k)) continue
     seen.add(k)
     dedupLeaks.push(l)

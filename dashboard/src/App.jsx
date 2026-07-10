@@ -2,7 +2,7 @@ import React from 'react'
 import RequestTable from './components/RequestTable.jsx'
 import HostBarChart from './components/HostBarChart.jsx'
 
-const WS_URL = 'ws://localhost:18889'
+const WS_URL = 'ws://127.0.0.1:18889'
 const MAX_ROWS = 500
 
 export default function App() {
