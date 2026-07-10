@@ -1,0 +1,24 @@
+{
+  "name": "wirewatch",
+  "version": "0.1.0",
+  "description": "本地 HTTP 代理流量审计工具：实时仪表盘 + 反常请求标记 + 敏感字段检测",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -n proxy,dash -c green,cyan \"npm:dev:proxy\" \"npm:dev:dash\"",
+    "dev:proxy": "node proxy/server.js",
+    "dev:dash": "vite",
+    "build": "vite build",
+    "start": "node proxy/server.js"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "vite": "^5.4.11"
+  }
+}
