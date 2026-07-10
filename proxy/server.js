@@ -3,6 +3,8 @@
 // analyze 管线与第一阶段一致，只把代理入口从手写 http 换成 http-mitm-proxy
 
 import path from 'node:path'
+import os from 'node:os'
+import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import { Proxy } from 'http-mitm-proxy'
@@ -14,6 +16,8 @@ const WS_PORT = 18889
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const CA_DIR = path.join(__dirname, '..', '.mitm-ca') // CA 与域名证书存放目录
+// 运行时配置文件（用户目录下，供 claude 启动函数读取端口与 CA 路径）
+const RUNTIME_FILE = path.join(os.homedir(), '.wirewatch', 'runtime.json')
 
 // 全局状态（第一阶段保留）
 let reqId = 0
@@ -141,6 +145,22 @@ proxy.listen({ port: PROXY_PORT, host: '0.0.0.0', sslCaDir: CA_DIR }, (err) => {
     process.exit(1)
   }
   const caCertPath = proxy.ca.getCACertPath()
+
+  // 写运行时配置，供 claude 启动函数读取（端口/CA 路径变了也自动跟上）
+  try {
+    fs.mkdirSync(path.dirname(RUNTIME_FILE), { recursive: true })
+    fs.writeFileSync(RUNTIME_FILE, JSON.stringify({
+      port: PROXY_PORT,
+      ws: WS_PORT,
+      ca: caCertPath,
+      pid: process.pid,
+      startedAt: Date.now()
+    }, null, 2))
+    console.log(`运行时配置已写入: ${RUNTIME_FILE}`)
+  } catch (e) {
+    console.error(`运行时配置写入失败: ${e.message}`)
+  }
+
   console.log(`WireWatch 第二阶段已启动（HTTP + HTTPS 解密）：`)
   console.log(`  代理:  http://localhost:${PROXY_PORT}  （明文 HTTP + HTTPS 解密同端口）`)
   console.log(`  WebSocket: ws://localhost:${WS_PORT}`)
