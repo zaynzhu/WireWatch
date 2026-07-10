@@ -144,6 +144,44 @@ function scanBody(buf, contentType) {
   return { summary, leaks: leaks.map(({ field, type }) => ({ field, type })) }
 }
 
+// 解析 SSE 流式响应（Anthropic 格式），把 content_block_delta 的文本片段拼成可读文本
+// 事件形如：
+//   event: content_block_delta
+//   data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"你"}}
+// 还兼容 thinking_delta（思考过程）和 input_json_delta（工具调用入参）
+function parseSSE(buf) {
+  const text = buf.toString('utf8')
+  const parts = []
+  for (const line of text.split('\n')) {
+    const s = line.trimStart()
+    if (!s.startsWith('data:')) continue
+    const jsonStr = s.slice(5).trim()
+    if (!jsonStr || jsonStr === '[DONE]') continue
+    let ev
+    try { ev = JSON.parse(jsonStr) } catch { continue }
+    if (!ev || ev.type !== 'content_block_delta' || !ev.delta) continue
+    const d = ev.delta
+    if (d.type === 'text_delta' && typeof d.text === 'string') parts.push(d.text)
+    else if (d.type === 'thinking_delta' && typeof d.thinking === 'string') parts.push(d.thinking)
+    else if (d.type === 'input_json_delta' && typeof d.partial_json === 'string') parts.push(d.partial_json)
+  }
+  return parts.join('')
+}
+
+// 生成响应体摘要
+// SSE -> 拼接的文本（对话内容，截断）；非 SSE -> 复用 scanBody 脱敏摘要
+function scanRespSummary(buf, contentType) {
+  if (!buf || buf.length === 0) return ''
+  const ct = (contentType || '').toLowerCase()
+  if (ct.includes('event-stream')) {
+    const text = parseSSE(buf)
+    if (!text) return ''
+    return text.length > 500 ? text.slice(0, 500) + '…' : text
+  }
+  // 非 SSE 复用请求体的脱敏摘要逻辑（但不关心其 leaks）
+  return scanBody(buf, contentType).summary
+}
+
 // 递归遍历 JSON，记录命中的字段名和值定位
 function walkJson(obj, path, leaks) {
   if (obj === null || typeof obj !== 'object') return
@@ -174,8 +212,10 @@ function scanText(text, leaks) {
   for (const pair of pairs) {
     const eq = pair.indexOf('=')
     if (eq < 0) continue
-    const k = decodeURIComponent(pair.slice(0, eq).trim())
-    const v = decodeURIComponent(pair.slice(eq + 1).trim())
+    // 响应体可能含非法 % 转义，decode 容错，崩了就跳过该 pair
+    let k, v
+    try { k = decodeURIComponent(pair.slice(0, eq).trim()); v = decodeURIComponent(pair.slice(eq + 1).trim()) }
+    catch { continue }
     const hit = matchName(k)
     if (hit) leaks.push({ field: k, type: hit, _valueRe: new RegExp(`(${escapeRe(k)}=)([^&;\\s]+)`, 'g') })
     else if (LEAK_RULES.find(r => r.type === 'LEAK_IP').re.test(v)) {
@@ -249,6 +289,9 @@ function analyze(input) {
   // 敏感字段：扫请求体
   const { summary, leaks: bodyLeaks } = scanBody(input.reqBody || Buffer.alloc(0), input.reqContentType)
 
+  // 响应体摘要（SSE 流式对话内容会被拼成可读文本）
+  const respSummary = scanRespSummary(input.resBody || Buffer.alloc(0), input.resContentType)
+
   // 去重 leaks：按 “类型:末段字段名” 去重
   // 这样 events.0.device_id / events.1.device_id / ... 只记一次（同名字段在数组里重复几百次没意义）
   const seen = new Set()
@@ -280,7 +323,8 @@ function analyze(input) {
     ts: input.ts,
     flags: dedupFlags,
     leaks: dedupLeaks,
-    bodySummary: summary
+    bodySummary: summary,
+    respSummary
   }
 }
 

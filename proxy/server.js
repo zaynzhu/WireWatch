@@ -84,7 +84,8 @@ proxy.onResponseData((ctx, chunk, callback) => {
 
 // 响应结束：采集 + 分析 + 推送
 proxy.onResponseEnd((ctx, callback) => {
-  emitRecord(ctx)
+  try { emitRecord(ctx) }
+  catch (e) { console.error(`[proxy] emitRecord 异常: ${e.message}`) }
   return callback()
 })
 
@@ -118,6 +119,8 @@ function emitRecord(ctx, isErr = false) {
     ts: ctx._wwStart || Date.now(),
     reqBody,
     reqContentType: req.headers['content-type'],
+    resBody,
+    resContentType: res ? res.headers['content-type'] : '',
     rare
   })
 

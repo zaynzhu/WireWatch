@@ -97,13 +97,14 @@ export default function RequestTable({ rows, abnormalOnly, onToggleAbnormal, abn
             {shown.map((r) => {
               // 只“硬异常”才红：遥测被拒、罕见域名不触发高亮
               const abnormal = r.flags.some((f) => f !== 'RARE' && f !== 'TELEMETRY_BLOCKED')
+              const hasSummary = r.bodySummary || r.respSummary
               const isOpen = expanded.has(r.id)
               return (
                 <React.Fragment key={r.id}>
                   <tr
                     className={abnormal ? 'abnormal' : ''}
-                    style={{ cursor: r.bodySummary ? 'pointer' : 'default' }}
-                    onClick={() => r.bodySummary && toggleRow(r.id)}
+                    style={{ cursor: hasSummary ? 'pointer' : 'default' }}
+                    onClick={() => hasSummary && toggleRow(r.id)}
                   >
                     <td className="ts">{fmtTs(r.ts)}</td>
                     <td><span className={`method ${r.method}`}>{r.method}</span></td>
@@ -122,11 +123,17 @@ export default function RequestTable({ rows, abnormalOnly, onToggleAbnormal, abn
                       </div>
                     </td>
                   </tr>
-                  {isOpen && r.bodySummary && (
+                  {isOpen && hasSummary && (
                     <tr className="summary-row">
                       <td colSpan={8}>
                         <div className="sum-label">请求体摘要（敏感值已打码）：</div>
-                        <pre>{highlightSummary(r.bodySummary)}</pre>
+                        <pre>{r.bodySummary ? highlightSummary(r.bodySummary) : '(无请求体)'}</pre>
+                        {r.respSummary && (
+                          <>
+                            <div className="sum-label" style={{ marginTop: 8 }}>响应体摘要：</div>
+                            <pre>{highlightSummary(r.respSummary)}</pre>
+                          </>
+                        )}
                       </td>
                     </tr>
                   )}
