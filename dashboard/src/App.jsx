@@ -28,12 +28,24 @@ export default function App() {
       }
       ws.onmessage = (ev) => {
         if (stopped) return
-        let rec
+        let data
         try {
-          rec = JSON.parse(ev.data)
+          data = JSON.parse(ev.data)
         } catch {
           return
         }
+        // 历史补发：用快照初始化状态，避免重连/刷新丢数据
+        if (data.type === 'replay') {
+          const records = Array.isArray(data.records) ? data.records : []
+          setTotalSeen(data.totalSeen || 0)
+          setAbnormalCount(data.abnormalSeen || 0)
+          setHostCounts(data.hostCounts || {})
+          // records 是正序老→新，转成最新在顶部
+          setRows(records.slice().reverse().slice(0, MAX_ROWS))
+          return
+        }
+        // 实时记录
+        const rec = data
         setTotalSeen((n) => n + 1)
         // 反常计数同样排除 RARE / TELEMETRY_BLOCKED（与表格高亮口径一致）
         if (rec.flags && rec.flags.some((f) => f !== 'RARE' && f !== 'TELEMETRY_BLOCKED')) {

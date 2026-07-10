@@ -19,20 +19,41 @@ const CA_DIR = path.join(__dirname, '..', '.mitm-ca') // CA 与域名证书存�
 // 运行时配置文件（用户目录下，供 claude 启动函数读取端口与 CA 路径）
 const RUNTIME_FILE = path.join(os.homedir(), '.wirewatch', 'runtime.json')
 
-// 全局状态（第一阶段保留）
+// 全局状态
 let reqId = 0
-const hostCounts = new Map() // host -> 累计请求数（柱状图 + RARE 判定）
+let totalSeen = 0 // 总捕获数（全量，重连补发给前端）
+let abnormalSeen = 0 // 总反常数（全量）
+const RECENT_CAP = 500 // 历史缓冲上限（与表格上限一致）
+const recentRecords = [] // 最近 N 条记录，新连接补发用
+const hostCounts = new Map() // host -> 累计请求数（柱状图 + RARE 判定，全量）
 const wsClients = new Set()
+
+// 判断一条记录是否算“硬反常”（与前端高亮口径一致，排除 RARE / TELEMETRY_BLOCKED）
+function isAbnormal(record) {
+  return record.flags.some((f) => f !== 'RARE' && f !== 'TELEMETRY_BLOCKED')
+}
 
 // WebSocket 服务
 const wss = new WebSocketServer({ port: WS_PORT })
 wss.on('connection', (ws) => {
+  // 先补发历史快照，避免重连/刷新丢数据
+  ws.send(JSON.stringify({
+    type: 'replay',
+    records: recentRecords, // 正序老→新
+    totalSeen,
+    abnormalSeen,
+    hostCounts: Object.fromEntries(hostCounts)
+  }))
   wsClients.add(ws)
   ws.on('close', () => wsClients.delete(ws))
   console.log(`[ws] 客户端已连接，当前 ${wsClients.size} 个`)
 })
 
 function broadcast(record) {
+  totalSeen++
+  if (isAbnormal(record)) abnormalSeen++
+  recentRecords.push(record)
+  if (recentRecords.length > RECENT_CAP) recentRecords.shift()
   const msg = JSON.stringify(record)
   for (const ws of wsClients) {
     if (ws.readyState === ws.OPEN) ws.send(msg)
