@@ -1,17 +1,23 @@
-// WireWatch 第一阶段：明文 HTTP 代理 + WebSocket 推送
-// 代理端口 18888，WebSocket 端口 18889
-// 第二阶段在此基础加 HTTPS 解密：代理入口换 TLS 终结，analyze 不变，推送管线不变
+// WireWatch 第二阶段：HTTP + HTTPS 中间人解密代理 + WebSocket 推送
+// 代理端口 18888（同一端口既转发明文 HTTP，又解密 HTTPS CONNECT），WebSocket 端口 18889
+// analyze 管线与第一阶段一致，只把代理入口从手写 http 换成 http-mitm-proxy
 
-import http from 'node:http'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
+import { Proxy } from 'http-mitm-proxy'
 import { analyze } from './analyzer.js'
+import { caInstallGuide } from './ca-guide.js'
 
 const PROXY_PORT = 18888
 const WS_PORT = 18889
 
-// 全局状态
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const CA_DIR = path.join(__dirname, '..', '.mitm-ca') // CA 与域名证书存放目录
+
+// 全局状态（第一阶段保留）
 let reqId = 0
-const hostCounts = new Map() // host -> 累计请求数（用于柱状图 + RARE 判定）
+const hostCounts = new Map() // host -> 累计请求数（柱状图 + RARE 判定）
 const wsClients = new Set()
 
 // WebSocket 服务
@@ -29,136 +35,126 @@ function broadcast(record) {
   }
 }
 
-// HTTP 代理服务
-const proxy = http.createServer((req, res) => {
-  // CONNECT（HTTPS 隧道）一律拒绝，第一阶段不处理
-  if (req.method === 'CONNECT') {
-    res.writeHead(405, { 'Content-Type': 'text/plain' })
-    res.end('WireWatch: HTTPS 解密未启用（第一阶段只处理明文 HTTP）')
-    return
-  }
+// 解析 host/path：解密后 clientToProxyRequest.url 是相对路径，host 从库解析的 proxyToServerRequestOptions 取
+function resolveTarget(ctx) {
+  const opts = ctx.proxyToServerRequestOptions
+  const port = opts.port || (ctx.isSSL ? 443 : 80)
+  const defaultPort = ctx.isSSL ? 443 : 80
+  // 保留端口（与第一阶段一致）；默认端口不附加
+  const host = defaultPort === port ? opts.host : `${opts.host}:${port}`
+  const path = opts.path || '/'
+  return { host, path, method: opts.method || ctx.clientToProxyRequest.method }
+}
 
-  const start = Date.now()
-  const id = ++reqId
+const proxy = new Proxy()
 
-  // 解析目标：代理请求的请求行是绝对 URI
-  let targetUrl
-  try {
-    targetUrl = new URL(req.url) // 绝对 URI 形式
-  } catch {
-    // 相对路径，用 Host 头兜底
-    const host = req.headers.host
-    if (!host) {
-      res.writeHead(400, { 'Content-Type': 'text/plain' })
-      res.end('WireWatch: 无法解析目标，缺少 Host')
-      return
-    }
-    targetUrl = new URL(req.url, `http://${host}`)
-  }
-
-  const host = targetUrl.host // 保留端口
-  const path = targetUrl.pathname + targetUrl.search // 含 query
-
-  // buffer 请求体
-  const reqChunks = []
-  req.on('data', (c) => reqChunks.push(c))
-  req.on('end', () => {
-    const reqBody = Buffer.concat(reqChunks)
-    const reqSize = reqBody.length + headerByteLength(req.rawHeaders)
-
-    // 转发请求到目标
-    const upstream = http.request({
-      method: req.method,
-      hostname: targetUrl.hostname,
-      port: targetUrl.port || 80,
-      path,
-      headers: req.headers
-    }, (upRes) => {
-      // buffer 响应体（为了计算大小；body 本阶段不入记录，但留口子）
-      const resChunks = []
-      upRes.on('data', (c) => resChunks.push(c))
-      upRes.on('end', () => {
-        const resBody = Buffer.concat(resChunks)
-        const respSize = resBody.length + headerByteLength(upRes.rawHeaders)
-        const duration = Date.now() - start
-
-        // 更新 host 计数
-        const prevCount = hostCounts.get(host) || 0
-        hostCounts.set(host, prevCount + 1)
-        const rare = prevCount === 0 // 之前从未出现过 = 罕见
-
-        // 生成记录
-        const record = analyze({
-          id,
-          method: req.method,
-          host,
-          path,
-          reqHeaders: req.headers,
-          resHeaders: upRes.headers,
-          reqSize,
-          respSize,
-          status: upRes.statusCode,
-          duration,
-          ts: start,
-          reqBody,
-          reqContentType: req.headers['content-type'],
-          rare
-        })
-
-        broadcast(record)
-        console.log(`[proxy] ${req.method} ${host}${path} ${upRes.statusCode} ${duration}ms flags=[${record.flags.join(',')}]`)
-
-        // 回传响应给客户端
-        res.writeHead(upRes.statusCode, upRes.headers)
-        res.end(resBody)
-      })
-      upRes.on('error', () => {
-        const duration = Date.now() - start
-        const record = analyze({
-          id, method: req.method, host, path,
-          reqHeaders: req.headers, resHeaders: {},
-          reqSize: reqBody.length, respSize: 0,
-          status: 0, duration, ts: start,
-          reqBody, reqContentType: req.headers['content-type'], rare: false
-        })
-        broadcast(record)
-        res.writeHead(502, { 'Content-Type': 'text/plain' })
-        res.end('WireWatch: 上游错误')
-      })
-    })
-    upstream.on('error', () => {
-      const duration = Date.now() - start
-      hostCounts.set(host, (hostCounts.get(host) || 0) + 1)
-      const record = analyze({
-        id, method: req.method, host, path,
-        reqHeaders: req.headers, resHeaders: {},
-        reqSize: reqBody.length, respSize: 0,
-        status: 0, duration, ts: start,
-        reqBody, reqContentType: req.headers['content-type'], rare: false
-      })
-      broadcast(record)
-      console.log(`[proxy] 上游错误 ${host}${path} flags=[${record.flags.join(',')}]`)
-      if (!res.headersSent) {
-        res.writeHead(502, { 'Content-Type': 'text/plain' })
-        res.end('WireWatch: 无法连接上游')
-      }
-    })
-    upstream.write(reqBody)
-    upstream.end()
-  })
-  req.on('error', () => {/* 客户端断开，忽略 */})
+// 请求开始：记录时间戳与 id，挂到 ctx
+proxy.onRequest((ctx, callback) => {
+  ctx._wwStart = Date.now()
+  ctx._wwId = ++reqId
+  ctx._wwReqChunks = []
+  return callback()
 })
 
-proxy.listen(PROXY_PORT, () => {
-  console.log(`WireWatch 第一阶段已启动：`)
-  console.log(`  HTTP 代理:  http://localhost:${PROXY_PORT}`)
-  console.log(`  WebSocket:  ws://localhost:${WS_PORT}`)
-  console.log(`  仪表盘:     http://localhost:5173  (npm run dev)`)
-  console.log(`测试: curl -x http://localhost:${PROXY_PORT} http://example.com`)
+// 旁路收集请求体 chunk，原样放行
+proxy.onRequestData((ctx, chunk, callback) => {
+  ctx._wwReqChunks.push(chunk)
+  return callback(null, chunk)
+})
+
+proxy.onRequestEnd((ctx, callback) => {
+  ctx._wwReqBody = Buffer.concat(ctx._wwReqChunks)
+  return callback()
+})
+
+// 响应阶段：准备收集响应体
+proxy.onResponse((ctx, callback) => {
+  ctx._wwResChunks = []
+  return callback()
+})
+
+proxy.onResponseData((ctx, chunk, callback) => {
+  ctx._wwResChunks.push(chunk)
+  return callback(null, chunk)
+})
+
+// 响应结束：采集 + 分析 + 推送
+proxy.onResponseEnd((ctx, callback) => {
+  emitRecord(ctx)
+  return callback()
+})
+
+function emitRecord(ctx, isErr = false) {
+  const req = ctx.clientToProxyRequest
+  const res = ctx.serverToProxyResponse
+  const { host, path, method } = resolveTarget(ctx)
+  const reqBody = ctx._wwReqBody || Buffer.alloc(0)
+  const resBody = Buffer.concat(ctx._wwResChunks || [])
+  const reqSize = reqBody.length + headerByteLength(req.rawHeaders)
+  const respSize = resBody.length + (res ? headerByteLength(res.rawHeaders) : 0)
+  const status = res ? res.statusCode : 0
+  const duration = ctx._wwStart ? Date.now() - ctx._wwStart : 0
+
+  // 更新 host 计数 + RARE
+  const prevCount = hostCounts.get(host) || 0
+  hostCounts.set(host, prevCount + 1)
+  const rare = !isErr && prevCount === 0
+
+  const record = analyze({
+    id: ctx._wwId,
+    method,
+    host,
+    path,
+    reqHeaders: req.headers,
+    resHeaders: res ? res.headers : {},
+    reqSize,
+    respSize,
+    status,
+    duration,
+    ts: ctx._wwStart || Date.now(),
+    reqBody,
+    reqContentType: req.headers['content-type'],
+    rare
+  })
+
+  broadcast(record)
+  const tag = isErr ? 'ERR' : `${status}`
+  console.log(`[proxy] ${method} ${host}${path} ${tag} ${duration}ms flags=[${record.flags.join(',')}]`)
+}
+
+// 错误：生成 status=0 记录
+proxy.onError((ctx, err, errorKind) => {
+  if (!ctx || !ctx._wwId) {
+    console.error(`[proxy] 错误（无 ctx）: ${errorKind} ${err?.message}`)
+    return
+  }
+  try {
+    emitRecord(ctx, true)
+  } catch (e) {
+    console.error(`[proxy] emitRecord 失败: ${e.message}`)
+  }
+})
+
+proxy.listen({ port: PROXY_PORT, host: '0.0.0.0', sslCaDir: CA_DIR }, (err) => {
+  if (err) {
+    console.error('代理启动失败:', err)
+    process.exit(1)
+  }
+  const caCertPath = proxy.ca.getCACertPath()
+  console.log(`WireWatch 第二阶段已启动（HTTP + HTTPS 解密）：`)
+  console.log(`  代理:  http://localhost:${PROXY_PORT}  （明文 HTTP + HTTPS 解密同端口）`)
+  console.log(`  WebSocket: ws://localhost:${WS_PORT}`)
+  console.log(`  仪表盘:  http://localhost:5173  (npm run dev)`)
+  console.log('')
+  console.log(caInstallGuide(caCertPath))
+  console.log('')
+  console.log(`明文测试: curl -x http://localhost:${PROXY_PORT} http://example.com`)
+  console.log(`HTTPS 测试: curl -x http://localhost:${PROXY_PORT} --cacert "${caCertPath}" https://example.com`)
 })
 
 // 估算 header 字节数（rawHeaders 是 [name, value, name, value, ...]）
 function headerByteLength(rawHeaders) {
+  if (!rawHeaders) return 0
   let n = 0
   for (let i = 0; i < rawHeaders.length; i += 2) {
     n += rawHeaders[i].length + 2 // ": "
