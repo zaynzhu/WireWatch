@@ -146,6 +146,7 @@ table.req tr.empty td {
 .method.PUT, .method.PATCH { color: var(--orange); }
 .method.DELETE { color: var(--red); }
 .method.CONNECT, .method.OPTIONS, .method.HEAD { color: var(--text-dim); }
+.method.WS { color: var(--purple); }
 .status { font-weight: 600; }
 .status.s2 { color: var(--green); }
 .status.s3 { color: var(--text-dim); }
@@ -173,6 +174,8 @@ table.req tr.empty td {
 .chip.LARGE { background: #3a2d10; color: var(--yellow); border-color: var(--yellow); }
 .chip.ODD_METHOD, .chip.ERR { background: #3a1414; color: var(--red); border-color: var(--red); }
 .chip.TELEMETRY_BLOCKED { background: #1a1f26; color: var(--text-dim); border-color: #30363d; }
+.chip.WS_SEND { background: #211a2e; color: var(--purple); border-color: var(--purple); }
+.chip.WS_RECV { background: #0d1f33; color: var(--blue); border-color: var(--blue); }
 .chip.s4, .chip.s5 { background: #3a1d1d; color: var(--red); border-color: var(--red); }
 
 /* body 摘要展开行 */

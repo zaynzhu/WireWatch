@@ -30,7 +30,7 @@ const wsClients = new Set()
 
 // 判断一条记录是否算“硬反常”（与前端高亮口径一致，排除 RARE / TELEMETRY_BLOCKED）
 function isAbnormal(record) {
-  return record.flags.some((f) => f !== 'RARE' && f !== 'TELEMETRY_BLOCKED')
+  return record.flags.some((f) => f !== 'RARE' && f !== 'TELEMETRY_BLOCKED' && f !== 'WS_SEND' && f !== 'WS_RECV')
 }
 
 // WebSocket 服务
@@ -161,6 +161,60 @@ proxy.onError((ctx, err, errorKind) => {
   } catch (e) {
     console.error(`[proxy] emitRecord 失败: ${e.message}`)
   }
+})
+
+// WebSocket 流量采集：每个 frame 生成一条记录推给仪表盘
+// Claude Code 用 SSE 不走 WS，这里是为“其他用 WS 的工具”做通用支持
+proxy.onWebSocketFrame((ctx, type, fromServer, message, flags, callback) => {
+  try {
+    // 解析 WS 目标 host/path
+    let wsHost = '', wsPath = '/'
+    const creq = ctx.connectRequest
+    if (creq && creq.url) {
+      // CONNECT 请求 url 形如 "host:port"
+      wsHost = String(creq.url)
+    }
+    const wsOpts = ctx.proxyToServerWebSocketOptions
+    if (wsOpts && wsOpts.url) {
+      try {
+        const u = new URL(wsOpts.url)
+        wsHost = u.host
+        wsPath = u.pathname + u.search
+      } catch { /* url 非标准时用 connectRequest 的 host */ }
+    }
+
+    // message 是 ws RawData（Buffer / Buffer[] / string）
+    let body
+    if (Buffer.isBuffer(message)) body = message
+    else if (Array.isArray(message)) body = Buffer.concat(message.map((b) => Buffer.isBuffer(b) ? b : Buffer.from(String(b))))
+    else body = Buffer.from(String(message))
+
+    const id = ++reqId
+    const start = Date.now()
+    const record = analyze({
+      id,
+      method: 'WS',
+      host: wsHost,
+      path: wsPath,
+      reqHeaders: {},
+      resHeaders: {},
+      reqSize: body.length,
+      respSize: 0,
+      status: 200, // WS frame 无状态码，占位
+      duration: 0,
+      ts: start,
+      reqBody: body,
+      reqContentType: type === 'binary' ? '' : 'application/json',
+      rare: false
+    })
+    // 方向标记：fromServer=true = 服务器→客户端
+    record.flags = [fromServer ? 'WS_RECV' : 'WS_SEND', ...record.flags]
+    broadcast(record)
+    console.log(`[ws-frame] ${wsHost}${wsPath} ${fromServer ? '←' : '→'} ${type} ${body.length}B flags=[${record.flags.join(',')}]`)
+  } catch (e) {
+    console.error(`[proxy] WS frame 采集异常: ${e.message}`)
+  }
+  return callback()
 })
 
 proxy.listen({ port: PROXY_PORT, host: '0.0.0.0', sslCaDir: CA_DIR }, (err) => {
