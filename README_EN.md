@@ -38,6 +38,7 @@ A local HTTP/HTTPS man-in-the-middle proxy with a real-time dashboard that **sho
 
 - **HTTPS MITM Decryption** -- Built on http-mitm-proxy; auto-generates a self-signed CA and dynamically signs per-domain certs to decrypt all HTTPS traffic
 - **Real-time Dashboard** -- Hand-written React table + per-host bar chart, WebSocket streaming, history survives page refresh
+- **Request Detail Panel** -- Click any request to inspect full request/response headers and body; gzip/br auto-decompressed, SSE stitched into readable conversation, sensitive values masked before display
 - **Anomaly Marking** -- Scan paths, non-success status, oversized, rare domains, odd methods; red/grey graded so real signals aren't drowned
 - **Sensitive Field Detection** -- Catches token / device ID / geo / user ID / hostname exfiltration; auth headers are exempt, only genuinely suspicious fields are flagged
 - **SSE Streaming Assembly** -- Stitches Claude's streaming responses (`text/event-stream`) into readable text so you see the tool's replies in the dashboard
