@@ -9,10 +9,10 @@ README 面向外部用户（安装/用法），本文只放下次开发**必须�
 
 ## 项目结构
 
-- `proxy/server.js` -- 代理主体（http-mitm-proxy + WS 推送 + ws 补发历史 + WS frame 采集）
-- `proxy/analyzer.js` -- 分析纯函数（反常信号 + LEAK 规则 + 脱敏摘要 + SSE 解析），与传输层解耦，改 TLS 入口不动它
+- `proxy/server.js` -- 代理主体（http-mitm-proxy + WS 推送 + ws 补发历史 + WS frame 采集 + /detail 详情接口 + 分析侧解压）
+- `proxy/analyzer.js` -- 分析纯函数（反常信号 + LEAK 规则 + 脱敏摘要 + SSE 解析 + buildDetail 详情构建），与传输层解耦，改 TLS 入口不动它
 - `proxy/ca-guide.js` -- 跨平台 CA 安装指引
-- `dashboard/src/` -- Vite+React 前端（表格/柱状图，ws 重连补发）
+- `dashboard/src/` -- Vite+React 前端（表格/柱状图，ws 重连补发，请求详情面板）
 - `setup/claude-ww.ps1` + `install-profile.ps1` -- 自适应 claude 函数 + 一键安装
 - `.mitm-ca/` -- CA 与私钥，**gitignore，禁区**
 
@@ -31,6 +31,13 @@ curl -x http://localhost:18888 --ssl-no-revoke --cacert .mitm-ca/certs/ca.pem ht
 ## 端口约定
 
 代理 `18888`、WebSocket `18889`、仪表盘 `5173`。改端口只改 `server.js` 顶部 `PROXY_PORT`/`WS_PORT` 常量，重启后 `~/.wirewatch/runtime.json` 自动更新，自适应函数与前端不用动。
+
+## 详情面板口径
+
+- **数据流**：`emitRecord` 时 `buildDetail` 脱敏入库（`detailStore`，24MB 字节预算 LRU，单侧 body 64KB 截断），前端点开行按需 `GET 127.0.0.1:18889/detail/:id`，404 则降级 500 字摘要。接口仅绑回环 + CORS `*`（仪表盘跨端口 fetch 需要），详情含完整头/体，**绝不能改成绑 0.0.0.0**。
+- **分析侧解压**：gzip/deflate/br 响应转发字节不动，`decodeForScan` 解压副本供摘要/详情；改传输层别把解压挪进转发链路。
+- **掩码层级**：鉴权头值保留前 12 字符（`Bearer sk-an…[MASKED · 原长 N 字符]`）；LEAK 命中值整体替换 `MASKED_*`；body 内回显的鉴权字段值由 `AUTH_BODY_VALUE_RE` 兜底打码（仅影响详情展示，不影响 flags）。前端 `highlightMasked` 依赖这些掩码字面量，改措辞要同步。
+- 详情缺失时的降级 UI 由 `DetailPanel` 的 `miss` 状态处理，勿删。
 
 ## 反常判定口径（改要四处同步）
 

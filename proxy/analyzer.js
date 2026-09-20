@@ -257,6 +257,100 @@ function escapeRe(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+// ============ 详情构建（请求详情面板用） ============
+// 详情 = 完整 headers + 更长 body（截断），敏感值先打码再入库
+// 打码在服务端做，仪表盘永不接触明文敏感值，不成为第二个泄露源
+
+// 详情 body 截断上限（摘要 500 字不够看，但也不无限存）
+const DETAIL_BODY_MAX = 64 * 1024
+
+// 鉴权头掩码保留前缀形状，审计时能看出 scheme（如 Bearer / sk-ant-）
+function maskAuthValue(v) {
+  const s = String(v)
+  const keep = s.slice(0, 12)
+  return `${keep}…[MASKED · 原长 ${s.length} 字符]`
+}
+
+function maskHeader(name, value) {
+  const lower = String(name).toLowerCase()
+  if (AUTH_HEADERS.has(lower)) return maskAuthValue(value)
+  // 非鉴权头：LEAK 规则命中字段名的，值整体打码；IP 正则命中的替换 IP
+  const type = classifyHeader(name)
+  if (type) return MASK_LABEL[type]
+  const ipRe = LEAK_RULES.find(r => r.type === 'LEAK_IP').re
+  ipRe.lastIndex = 0
+  if (ipRe.test(String(value))) return String(value).replace(ipRe, MASK_LABEL.LEAK_IP)
+  return value
+}
+
+// headers -> [[name, maskedValue], ...]（保留重复头，如多个 set-cookie）
+function maskHeaders(rawHeaders) {
+  const out = []
+  if (!rawHeaders) return out
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    out.push([String(rawHeaders[i]), maskHeader(rawHeaders[i], rawHeaders[i + 1] ?? '')])
+  }
+  return out
+}
+
+// 详情体：utf8 文本先按 LEAK 值打码再截断；二进制给十六进制头
+// SSE（event-stream）响应先经 parseSSE 拼成可读对话文本，再走统一打码
+function detailBody(buf, contentType) {
+  if (!buf || buf.length === 0) return { body: '', truncated: false, binary: false }
+  const ct = (contentType || '').toLowerCase()
+  const isText = ct.includes('json') || ct.includes('form') || ct.includes('text') || ct.includes('xml') || ct.includes('urlencoded') || ct.includes('event-stream')
+  if (!isText) {
+    const head = buf.subarray(0, 64)
+    return { body: head.toString('hex'), truncated: buf.length > 64, binary: true }
+  }
+  let text = ct.includes('event-stream') ? parseSSE(buf) : buf.toString('utf8')
+  if (!text) return { body: '', truncated: false, binary: false }
+  // 打码：JSON 字段值（复用 valueRegex 定位）/ form k=v / 裸 IP
+  let leaks = []
+  if (ct.includes('json')) {
+    try { walkJson(JSON.parse(text), [], leaks) } catch { leaks = [] }
+  } else if (!ct.includes('event-stream')) {
+    scanText(text, leaks)
+  }
+  for (const l of leaks) {
+    if (l._valueRe) text = text.replace(l._valueRe, `$1"${MASK_LABEL[l.type]}"`)
+  }
+  const ipRe = LEAK_RULES.find(r => r.type === 'LEAK_IP').re
+  ipRe.lastIndex = 0
+  text = text.replace(ipRe, MASK_LABEL.LEAK_IP)
+  // 展示层兜底：正文里回显的鉴权字段值也打码（不影响 flags 分析，只影响详情展示）
+  // 替换值本身带引号，无需额外包裹
+  text = text.replace(AUTH_BODY_VALUE_RE, `$1${MASK_LABEL.LEAK_TOKEN}`)
+  const truncated = text.length > DETAIL_BODY_MAX
+  if (truncated) text = text.slice(0, DETAIL_BODY_MAX) + '…[截断]'
+  return { body: text, truncated, binary: false }
+}
+
+// 展示层兜底正则：正文 JSON 里「鉴权字段名": "<值>"」整体打码值
+// 值限 8 字符以上，避免误伤 echo 回显的短字段名本身
+const AUTH_BODY_VALUE_RE = new RegExp(
+  `("[^"]*(?:` +
+  ['authorization', 'proxy-authorization', 'cookie', 'x-api-key', 'api-key', 'apikey', 'access-token', 'access_token'].map(escapeRe).join('|') +
+  `)[^"]*"\\s*:\\s*)("[^"\\n]{8,}")`, 'gi'
+)
+
+// input: { reqRawHeaders, resRawHeaders, reqBody, resBody, reqContentType, resContentType }
+// 返回 { reqHeaders, resHeaders, reqBody, reqTruncated, reqBinary, resBody, resTruncated, resBinary }
+function buildDetail(input) {
+  const req = detailBody(input.reqBody || Buffer.alloc(0), input.reqContentType)
+  const res = detailBody(input.resBody || Buffer.alloc(0), input.resContentType)
+  return {
+    reqHeaders: maskHeaders(input.reqRawHeaders),
+    resHeaders: maskHeaders(input.resRawHeaders),
+    reqBody: req.body,
+    reqTruncated: req.truncated,
+    reqBinary: req.binary,
+    resBody: res.body,
+    resTruncated: res.truncated,
+    resBinary: res.binary
+  }
+}
+
 // 综合判定：生成完整记录
 // input: { id, method, host, path, reqHeaders, resHeaders, reqSize, respSize, status, duration, ts, reqBody, resContentType }
 function analyze(input) {
@@ -328,4 +422,4 @@ function analyze(input) {
   }
 }
 
-export { analyze, LARGE_SIZE }
+export { analyze, LARGE_SIZE, buildDetail, DETAIL_BODY_MAX }

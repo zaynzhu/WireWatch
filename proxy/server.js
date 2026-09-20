@@ -5,10 +5,12 @@
 import path from 'node:path'
 import os from 'node:os'
 import fs from 'node:fs'
+import zlib from 'node:zlib'
+import http from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import { Proxy } from 'http-mitm-proxy'
-import { analyze } from './analyzer.js'
+import { analyze, buildDetail } from './analyzer.js'
 import { caInstallGuide } from './ca-guide.js'
 
 const PROXY_PORT = 18888
@@ -28,13 +30,53 @@ const recentRecords = [] // 最近 N 条记录，新连接补发用
 const hostCounts = new Map() // host -> 累计请求数（柱状图 + RARE 判定，全量）
 const wsClients = new Set()
 
+// 详情库：id -> 脱敏后的完整头/体，按字节预算淘汰（与 500 条窗口联动）
+const DETAIL_BUDGET = 24 * 1024 * 1024
+const detailStore = new Map()
+let detailBytes = 0
+
+function putDetail(id, detail) {
+  const size = detail._size || 0
+  if (detailBytes + size > DETAIL_BUDGET) {
+    // 从最老开始淘汰到能装下为止
+    for (const key of detailStore.keys()) {
+      if (detailBytes + size <= DETAIL_BUDGET) break
+      detailBytes -= detailStore.get(key)._size || 0
+      detailStore.delete(key)
+    }
+    // 单条超过预算的（罕见），不留详情
+    if (detailBytes + size > DETAIL_BUDGET) return
+  }
+  detailStore.set(id, detail)
+  detailBytes += size
+}
+
 // 判断一条记录是否算“硬反常”（与前端高亮口径一致，排除 RARE / TELEMETRY_BLOCKED）
 function isAbnormal(record) {
   return record.flags.some((f) => f !== 'RARE' && f !== 'TELEMETRY_BLOCKED' && f !== 'WS_SEND' && f !== 'WS_RECV')
 }
 
-// WebSocket 服务
-const wss = new WebSocketServer({ port: WS_PORT })
+// 同端口 HTTP 服务承载 /detail/:id 按需拉取（仪表盘是独立端口，需允许跨源；接口仅绑定回环）
+const CORS_HEADERS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET' }
+const wsHttp = http.createServer((req, res) => {
+  const m = req.url && req.url.match(/^\/detail\/(\d+)$/)
+  if (m) {
+    const d = detailStore.get(Number(m[1]))
+    if (d) {
+      const { _size, ...payload } = d
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS })
+      res.end(JSON.stringify(payload))
+    } else {
+      res.writeHead(404, { 'content-type': 'application/json', ...CORS_HEADERS })
+      res.end(JSON.stringify({ error: 'not_found' }))
+    }
+    return
+  }
+  res.writeHead(404)
+  res.end()
+})
+const wss = new WebSocketServer({ server: wsHttp, host: '127.0.0.1' })
+wsHttp.listen(WS_PORT, '127.0.0.1')
 wss.on('connection', (ws) => {
   // 先补发历史快照，避免重连/刷新丢数据
   ws.send(JSON.stringify({
@@ -110,6 +152,18 @@ proxy.onResponseEnd((ctx, callback) => {
   return callback()
 })
 
+// 解压响应体副本供分析：gzip/deflate/br 转发字节不动（旁路观察原样转发），
+// 只把解压结果交给摘要/详情管线；解压失败（伪 gzip、截断）退回原始字节
+function decodeForScan(buf, contentEncoding) {
+  const enc = String(contentEncoding || '').toLowerCase()
+  try {
+    if (enc.includes('br')) return zlib.brotliDecompressSync(buf)
+    if (enc.includes('gzip')) return zlib.gunzipSync(buf)
+    if (enc.includes('deflate')) return zlib.inflateSync(buf)
+  } catch { /* 解压失败退回原始字节 */ }
+  return buf
+}
+
 function emitRecord(ctx, isErr = false) {
   const req = ctx.clientToProxyRequest
   const res = ctx.serverToProxyResponse
@@ -120,6 +174,10 @@ function emitRecord(ctx, isErr = false) {
   const respSize = resBody.length + (res ? headerByteLength(res.rawHeaders) : 0)
   const status = res ? res.statusCode : 0
   const duration = ctx._wwStart ? Date.now() - ctx._wwStart : 0
+
+  // 分析侧解压副本：摘要扫描 / SSE 拼接 / 详情都基于明文；转发仍走原始字节
+  const reqScan = decodeForScan(reqBody, req.headers['content-encoding'])
+  const resScan = decodeForScan(resBody, res ? res.headers['content-encoding'] : '')
 
   // 更新 host 计数 + RARE
   const prevCount = hostCounts.get(host) || 0
@@ -138,12 +196,24 @@ function emitRecord(ctx, isErr = false) {
     status,
     duration,
     ts: ctx._wwStart || Date.now(),
-    reqBody,
+    reqBody: reqScan,
     reqContentType: req.headers['content-type'],
-    resBody,
+    resBody: resScan,
     resContentType: res ? res.headers['content-type'] : '',
     rare
   })
+
+  // 详情入库（脱敏后），供 /detail/:id 拉取
+  const detail = buildDetail({
+    reqRawHeaders: req.rawHeaders,
+    resRawHeaders: res ? res.rawHeaders : [],
+    reqBody: reqScan,
+    reqContentType: req.headers['content-type'],
+    resBody: resScan,
+    resContentType: res ? res.headers['content-type'] : ''
+  })
+  detail._size = Buffer.byteLength(JSON.stringify(detail))
+  putDetail(ctx._wwId, detail)
 
   broadcast(record)
   const tag = isErr ? 'ERR' : `${status}`
@@ -241,7 +311,7 @@ proxy.listen({ port: PROXY_PORT, host: '0.0.0.0', sslCaDir: CA_DIR }, (err) => {
 
   console.log(`WireWatch 第二阶段已启动（HTTP + HTTPS 解密）：`)
   console.log(`  代理:  http://localhost:${PROXY_PORT}  （明文 HTTP + HTTPS 解密同端口）`)
-  console.log(`  WebSocket: ws://localhost:${WS_PORT}`)
+  console.log(`  WebSocket: ws://127.0.0.1:${WS_PORT}  （详情拉取 http://127.0.0.1:${WS_PORT}/detail/:id，仅本机）`)
   console.log(`  仪表盘:  http://localhost:5173  (npm run dev)`)
   console.log('')
   console.log(caInstallGuide(caCertPath))

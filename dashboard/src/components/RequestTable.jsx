@@ -1,5 +1,8 @@
 import React from 'react'
 
+const WS_PORT = 18889
+const DETAIL_URL = `http://127.0.0.1:${WS_PORT}/detail`
+
 const FLAG_META = {
   SCAN: { label: 'SCAN', cls: 'SCAN' },
   ODD_METHOD: { label: 'ODD METHOD', cls: 'ODD_METHOD' },
@@ -39,20 +42,108 @@ function statusClass(s) {
 function highlightSummary(summary) {
   if (!summary) return null
   const parts = []
-  const re = /(MASKED_TOKEN|MASKED_IP|MASKED_UID|MASKED_HOST|MASKED_GEO)/g
+  const re = /(MASKED_TOKEN|MASKED_IP|MASKED_UID|MASKED_HOST|MASKED_GEO|MASKED · 原长 \d+ 字符)/g
   let last = 0
   let m
   let i = 0
   while ((m = re.exec(summary)) !== null) {
     if (m.index > last) parts.push(summary.slice(last, m.index))
-    const cls = m[1].replace('MASKED_', 'leak-').toLowerCase()
-      .replace('token', 'token').replace('ip', 'ip').replace('uid', 'uid')
-      .replace('host', 'host').replace('geo', 'geo')
-    parts.push(<span key={i++} className={cls}>{m[1]}</span>)
+    parts.push(<span key={i++} className="masked">{m[1]}</span>)
     last = m.index + m[0].length
   }
   if (last < summary.length) parts.push(summary.slice(last))
   return parts
+}
+
+function HeadersTable({ headers }) {
+  if (!headers || headers.length === 0) return <div className="detail-empty">（无）</div>
+  return (
+    <table className="detail-headers">
+      <tbody>
+        {headers.map(([name, value], i) => (
+          <tr key={i}>
+            <td className="h-name">{name}</td>
+            <td className="h-val">{highlightMasked(String(value))}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  )
+}
+
+// 头值里 MASKED_xxx 或 鉴权掩码（前缀…[MASKED · 原长 N 字符]）高亮
+function highlightMasked(v) {
+  if (!v.includes('MASKED')) return v
+  const re = /(MASKED_[A-Z]+|[^\s]*…\[MASKED · 原长 \d+ 字符\])/g
+  const parts = []
+  let last = 0
+  let m
+  let i = 0
+  while ((m = re.exec(v)) !== null) {
+    if (m.index > last) parts.push(v.slice(last, m.index))
+    parts.push(<span key={i++} className="masked">{m[1]}</span>)
+    last = m.index + m[0].length
+  }
+  if (last < v.length) parts.push(v.slice(last))
+  return parts
+}
+
+function BodyBlock({ label, text, truncated, binary }) {
+  if (!text) return null
+  return (
+    <div className="detail-body-block">
+      <div className="sum-label">
+        {label}
+        {binary && <span className="detail-badge">二进制（十六进制前 64 字节）</span>}
+        {truncated && <span className="detail-badge">已截断（64KB 上限）</span>}
+      </div>
+      <pre>{highlightMasked(highlightSummary(text) ?? text)}</pre>
+    </div>
+  )
+}
+
+// 请求详情面板：点开行时按需拉取 /detail/:id（服务端已脱敏），失败降级为 500 字摘要
+function DetailPanel({ id, bodySummary, respSummary }) {
+  const [state, setState] = React.useState({ status: 'loading', detail: null })
+
+  React.useEffect(() => {
+    let dead = false
+    setState({ status: 'loading', detail: null })
+    fetch(`${DETAIL_URL}/${id}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then((d) => { if (!dead) setState({ status: 'ok', detail: d }) })
+      .catch(() => { if (!dead) setState({ status: 'miss', detail: null }) })
+    return () => { dead = true }
+  }, [id])
+
+  if (state.status === 'loading') return <div className="detail-loading">详情加载中…</div>
+  if (state.status === 'miss') {
+    return (
+      <>
+        <div className="detail-warn">⚠ 详情已过保留窗口，以下为 500 字脱敏摘要</div>
+        <BodyBlock label="请求体摘要（敏感值已打码）：" text={bodySummary} />
+        {respSummary && <BodyBlock label="响应体摘要：" text={respSummary} />}
+      </>
+    )
+  }
+  const d = state.detail
+  return (
+    <>
+      <div className="detail-warn">⚠ 详情已按 LEAK 规则打码，未必覆盖全部敏感内容，请勿外传</div>
+      <div className="detail-cols">
+        <div>
+          <div className="sum-label">请求头</div>
+          <HeadersTable headers={d.reqHeaders} />
+        </div>
+        <div>
+          <div className="sum-label">响应头</div>
+          <HeadersTable headers={d.resHeaders} />
+        </div>
+      </div>
+      <BodyBlock label="请求体（敏感值已打码）：" text={d.reqBody} truncated={d.reqTruncated} binary={d.reqBinary} />
+      <BodyBlock label="响应体（敏感值已打码）：" text={d.resBody} truncated={d.resTruncated} binary={d.resBinary} />
+    </>
+  )
 }
 
 export default function RequestTable({ rows, abnormalOnly, onToggleAbnormal, abnormalCount, totalSeen }) {
@@ -99,15 +190,10 @@ export default function RequestTable({ rows, abnormalOnly, onToggleAbnormal, abn
             {shown.map((r) => {
               // 只“硬异常”才红：遥测被拒、罕见域名不触发高亮
               const abnormal = r.flags.some((f) => f !== 'RARE' && f !== 'TELEMETRY_BLOCKED' && f !== 'WS_SEND' && f !== 'WS_RECV')
-              const hasSummary = r.bodySummary || r.respSummary
               const isOpen = expanded.has(r.id)
               return (
                 <React.Fragment key={r.id}>
-                  <tr
-                    className={abnormal ? 'abnormal' : ''}
-                    style={{ cursor: hasSummary ? 'pointer' : 'default' }}
-                    onClick={() => hasSummary && toggleRow(r.id)}
-                  >
+                  <tr className={abnormal ? 'abnormal' : ''} style={{ cursor: 'pointer' }} onClick={() => toggleRow(r.id)}>
                     <td className="ts">{fmtTs(r.ts)}</td>
                     <td><span className={`method ${r.method}`}>{r.method}</span></td>
                     <td className="col-host" title={r.host}>{r.host}</td>
@@ -125,17 +211,10 @@ export default function RequestTable({ rows, abnormalOnly, onToggleAbnormal, abn
                       </div>
                     </td>
                   </tr>
-                  {isOpen && hasSummary && (
+                  {isOpen && (
                     <tr className="summary-row">
                       <td colSpan={8}>
-                        <div className="sum-label">请求体摘要（敏感值已打码）：</div>
-                        <pre>{r.bodySummary ? highlightSummary(r.bodySummary) : '(无请求体)'}</pre>
-                        {r.respSummary && (
-                          <>
-                            <div className="sum-label" style={{ marginTop: 8 }}>响应体摘要：</div>
-                            <pre>{highlightSummary(r.respSummary)}</pre>
-                          </>
-                        )}
+                        <DetailPanel id={r.id} bodySummary={r.bodySummary} respSummary={r.respSummary} />
                       </td>
                     </tr>
                   )}

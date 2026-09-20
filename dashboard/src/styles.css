@@ -201,6 +201,57 @@ tr.summary-row pre {
 .hl-uid { color: var(--yellow); font-weight: 600; }
 .hl-host { color: var(--purple); font-weight: 600; }
 .hl-geo { color: var(--blue); font-weight: 600; }
+.masked { color: var(--orange); font-weight: 600; }
+
+/* 请求详情面板 */
+.detail-loading { color: var(--text-dim); padding: 8px 0; }
+.detail-warn {
+  color: var(--yellow);
+  font-size: 11px;
+  margin-bottom: 8px;
+  padding: 5px 8px;
+  background: #2a2410;
+  border: 1px solid var(--yellow);
+  border-radius: 4px;
+  display: inline-block;
+}
+.detail-badge {
+  margin-left: 8px;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--text-dim);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 5px;
+}
+.detail-empty { color: var(--text-dim); }
+.detail-cols { display: flex; gap: 16px; flex-wrap: wrap; }
+.detail-cols > div { flex: 1; min-width: 280px; }
+table.detail-headers {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: "Consolas", monospace;
+  margin-bottom: 8px;
+}
+table.detail-headers td {
+  padding: 2px 6px;
+  vertical-align: top;
+  border-bottom: 1px solid #21262d;
+}
+table.detail-headers td.h-name {
+  color: var(--accent);
+  white-space: nowrap;
+  width: 1%;
+}
+table.detail-headers td.h-val {
+  color: var(--text);
+  word-break: break-all;
+}
+.detail-body-block { margin-top: 8px; }
+.detail-body-block pre {
+  max-height: 260px;
+  overflow: auto;
+}
 
 /* 柱状图区 */
 .chart-panel {
